@@ -1,0 +1,49 @@
+name: Precos do Aldi
+
+on:
+  schedule:
+    - cron: "41 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: precos-aldi
+  cancel-in-progress: false
+
+jobs:
+  aldi:
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar dependencias
+        run: |
+          pip install playwright==1.49.1
+          python -m playwright install --with-deps chromium
+
+      - name: Coletar precos do Aldi
+        id: coleta
+        continue-on-error: true
+        run: python aldi.py --minutes 50
+
+      - name: Salvar aldi.json
+        run: |
+          test -f aldi.json || exit 0
+          git config user.name "precos-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add aldi.json
+          git diff --cached --quiet && exit 0
+          git commit -m "Aldi de $(date -u +%d/%m/%Y)"
+          git pull --rebase
+          git push
+
+      - name: Avisar se falhou
+        if: steps.coleta.outcome == 'failure'
+        run: exit 1
