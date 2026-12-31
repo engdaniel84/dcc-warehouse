@@ -11,6 +11,7 @@ Se o site recusar (401, 403 ou 429), ele para na hora e não insiste.
 """
 import argparse
 import asyncio
+import base64
 import datetime
 import html
 import json
@@ -40,6 +41,21 @@ SIZE = re.compile(r"^\d+(?:[.,]\d+)?(?:\s*x\s*\d+(?:[.,]\d+)?)?\s*"
                   r"(?:kg|g|l|ltr|litres?|ml|cl|pack|pk|each|pieces?|sheets?|wash(?:es)?|rolls?|m|metres?|tablets?|capsules?)$", re.I)
 PHOTO = re.compile(r"^https://dm\.emea\.cms\.aldi\.cx/is/image/aldiprodeu/product/jpg/scaleWidth/\d+/(.+)$")
 PID = re.compile(r"/product/([^/?#]*?)-?0*(\d+)(?:[/?#]|$)")
+
+
+PIXEL = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==")
+
+
+async def scroll(page):
+    """Desce a página até o fim: o site só coloca o endereço da foto quando o produto aparece."""
+    for _ in range(40):
+        done = await page.evaluate(
+            "() => { window.scrollBy(0, window.innerHeight * 0.8);"
+            " return window.scrollY + window.innerHeight >= document.body.scrollHeight - 4; }")
+        await page.wait_for_timeout(200)
+        if done:
+            break
 
 
 class Refused(Exception):
@@ -110,8 +126,8 @@ CARDS_JS = """() => {
     seen.add(url);
     let img = '';
     for (const e of c.querySelectorAll('img, source'))
-      for (const u of [e.getAttribute('src'), e.getAttribute('srcset'), e.dataset.src, e.dataset.srcset])
-        if (!img && u && u.includes('/product/')) img = u;
+      for (const u of [e.getAttribute('src'), e.currentSrc, e.getAttribute('srcset'), e.dataset.src, e.dataset.srcset])
+        if (!img && u && u.includes('/aldiprodeu/product/')) img = u;
     out.push({url: url, text: c.innerText || '', img: img});
   }
   const h = document.querySelector('h1');
@@ -142,6 +158,9 @@ async def main():
         if not m:
             return False
         pid = m[2]
+        if len(d["n"].split()) == 1 and "-" in m[1]:      # veio só a marca: usa o nome do endereço
+            w = m[1].split("-")
+            d["n"] = " ".join(x for i, x in enumerate(w) if not i or x != w[i - 1]).title()
         was = items.get(pid, {})
         items[pid] = {"id": pid, **d, "u": url.rsplit("/", 1)[-1], "d": stamp}
         for f in ("k", "i"):
@@ -156,7 +175,12 @@ async def main():
         page = await ctx.new_page()
 
         async def light(route):
-            if route.request.resource_type in ("image", "font", "media"):
+            kind = route.request.resource_type
+            if kind == "image":
+                # Não baixa a foto, mas responde com um ponto vazio: se desse erro, o site trocaria
+                # o endereço dela por um desenho de "sem imagem".
+                await route.fulfill(status=200, content_type="image/png", body=PIXEL)
+            elif kind in ("font", "media"):
                 await route.abort()
             else:
                 await route.continue_()
@@ -176,6 +200,7 @@ async def main():
                     try:
                         await page.wait_for_selector('a[href*="/product/"]', timeout=12000)
                         await page.wait_for_timeout(700)
+                        await scroll(page)
                     except Exception:  # noqa: BLE001  categoria vazia
                         pass
                     got = await page.evaluate(CARDS_JS)
@@ -216,7 +241,8 @@ async def main():
         f.write(json.dumps(data, ensure_ascii=False)[:-1] + ', "items": [\n')
         f.write(",\n".join(json.dumps(x, ensure_ascii=False, separators=(",", ":")) for x in rows))
         f.write("\n]}\n")
-    print(f"Total {len(items)} produtos. Hoje: {n_cat} preços em {pages} categorias. {note}")
+    pics = sum(1 for x in items.values() if x.get("i"))
+    print(f"Total {len(items)} produtos, {pics} com foto. Hoje: {n_cat} preços em {pages} categorias. {note}")
     if sample:
         print("Exemplo que não deu para ler:", sample)
     if note or not n_cat:
